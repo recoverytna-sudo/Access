@@ -13,6 +13,15 @@ const MODULE_COLUMNS = [
 ];
 
 const SESSION_TTL_SEC = 12 * 60 * 60; // 12 Hours
+const YANGON_OFFSET_MS = 6.5 * 60 * 60 * 1000; // UTC+6:30
+const LOG_SHEET_NAME = 'Login_Logs';
+
+let logSheetReady = false;
+
+function getYangonTimestamp() {
+  const shifted = new Date(Date.now() + YANGON_OFFSET_MS);
+  return shifted.toISOString().slice(0, 19).replace('T', ' ');
+}
 
 function getSessionSecret() {
   if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
@@ -76,6 +85,7 @@ async function verifyGoogleIdToken(idToken) {
   }
 }
 
+// Read + Write scope (Login_Logs ရေးမှတ်နိုင်ရန် spreadsheets အပြည့်ပေးထားသည်)
 function getSheetsClient() {
   const email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
   const rawKey = process.env.GOOGLE_PRIVATE_KEY;
@@ -86,7 +96,7 @@ function getSheetsClient() {
   const auth = new google.auth.JWT({
     email,
     key: rawKey.replace(/\\n/g, '\n'),
-    scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly']
+    scopes: ['https://www.googleapis.com/auth/spreadsheets']
   });
 
   return google.sheets({ version: 'v4', auth });
@@ -105,21 +115,90 @@ function isExplicitDeny(val) {
   return ['deny', 'no', 'block', 'false', 'off', 'disallow', 'lock'].includes(v);
 }
 
-async function lookupStaffAccess(email) {
-  const spreadsheetId = process.env.SPREADSHEET_ID;
-  const sheetName = process.env.SHEET_NAME || 'Sheet1';
-  if (!spreadsheetId) throw new Error('SPREADSHEET_ID မထည့်ရသေးပါ။');
+// Login_Logs Tab မရှိသေးပါက အလိုအလျောက် တည်ဆောက်ရန်
+async function ensureLoginLogSheet(sheets, spreadsheetId) {
+  if (logSheetReady) return;
 
-  const sheets = getSheetsClient();
+  const meta = await sheets.spreadsheets.get({
+    spreadsheetId,
+    fields: 'sheets.properties.title'
+  });
+
+  const existing = (meta.data.sheets || []).map((s) => s.properties.title);
+  if (!existing.includes(LOG_SHEET_NAME)) {
+    try {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: [{ addSheet: { properties: { title: LOG_SHEET_NAME } } }]
+        }
+      });
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${LOG_SHEET_NAME}!A1:H1`,
+        valueInputOption: 'RAW',
+        requestBody: {
+          values: [[
+            'Timestamp',
+            'Gmail',
+            'Google_Name',
+            'Staff_Name',
+            'Staff_ID',
+            'Status',
+            'Login_Type',
+            'Device_Info'
+          ]]
+        }
+      });
+    } catch (e) {
+      // Tab already created concurrently
+    }
+  }
+
+  logSheetReady = true;
+}
+
+// ဝင်လာသမျှ Gmail များကို Login_Logs တွင် သိမ်းဆည်းခြင်း
+async function recordLoginLog(sheets, spreadsheetId, entry) {
+  try {
+    await ensureLoginLogSheet(sheets, spreadsheetId);
+    await sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: `${LOG_SHEET_NAME}!A:H`,
+      valueInputOption: 'RAW',
+      insertDataOption: 'INSERT_ROWS',
+      requestBody: {
+        values: [[
+          getYangonTimestamp(),
+          entry.email || '',
+          entry.googleName || '',
+          entry.staffName || '-',
+          entry.staffId || '-',
+          entry.status || '',
+          entry.loginType || 'Google Sign-In',
+          entry.deviceInfo || ''
+        ]]
+      }
+    });
+  } catch (err) {
+    // Log ရေးမရလည်း Portal Login မရပ်သွားအောင် Error ကို Console မှာသာ မှတ်မည်
+    console.error('Login Log Write Warning:', err.message);
+  }
+}
+
+async function lookupStaffAccess(sheets, spreadsheetId, email) {
+  const sheetName = process.env.SHEET_NAME || 'Sheet1';
+
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
     range: `${sheetName}!A1:Z2000`
   });
 
   const rows = res.data.values || [];
-  if (rows.length < 2) return null;
+  if (rows.length < 2) {
+    return { found: false, allowed: false, staff: null, modules: {} };
+  }
 
-  // Header Map ဖြင့် Column Index ရှာခြင်း
   const headerMap = {};
   rows[0].forEach((h, idx) => {
     const key = normalizeHeader(h);
@@ -139,7 +218,6 @@ async function lookupStaffAccess(email) {
     if (rowEmail === targetEmail) {
       const portalAllowed = isAllowValue(r[portalIdx]);
 
-      // Module 8 ခု၏ ခွင့်ပြုချက်များ စစ်ဆေးခြင်း
       const rawModules = {};
       let hasAnyAllowInModules = false;
 
@@ -154,10 +232,8 @@ async function lookupStaffAccess(email) {
       MODULE_COLUMNS.forEach((modName) => {
         const val = rawModules[modName];
         if (hasAnyAllowInModules) {
-          // Module column များတွင် Allow စတင်သတ်မှတ်ထားပါက Allow ရေးထားသည်များကိုသာ ဖွင့်မည်
           modules[modName] = isAllowValue(val);
         } else {
-          // Module column များ အလွတ်ထားပါက Deny ဟု တမင်ရေးထားသည်မှလွဲ၍ အားလုံးဖွင့်ပေးမည်
           modules[modName] = !isExplicitDeny(val);
         }
       });
@@ -178,6 +254,17 @@ async function lookupStaffAccess(email) {
   return { found: false, allowed: false, staff: null, modules: {} };
 }
 
+function getShortDevice(req) {
+  const ua = String(req.headers['user-agent'] || '');
+  const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  let os = 'Desktop';
+  if (/Android/i.test(ua)) os = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Mac OS/i.test(ua)) os = 'macOS';
+  return ip ? `${os} (${ip})` : os;
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -189,11 +276,17 @@ module.exports = async function handler(req, res) {
   }
 
   try {
+    const spreadsheetId = process.env.SPREADSHEET_ID;
+    if (!spreadsheetId) {
+      return res.status(500).json({ ok: false, error: 'SPREADSHEET_ID မထည့်ရသေးပါ။' });
+    }
+
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
     const { idToken, sessionToken } = body;
 
     let googleUser = null;
     let newSessionToken = null;
+    let isFreshSignIn = false;
 
     if (idToken) {
       googleUser = await verifyGoogleIdToken(idToken);
@@ -205,6 +298,7 @@ module.exports = async function handler(req, res) {
         });
       }
       newSessionToken = createSessionToken(googleUser);
+      isFreshSignIn = true;
     } else if (sessionToken) {
       googleUser = verifySessionToken(sessionToken);
       if (!googleUser) {
@@ -222,9 +316,25 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    const access = await lookupStaffAccess(googleUser.email);
+    const sheets = getSheetsClient();
+    const access = await lookupStaffAccess(sheets, spreadsheetId, googleUser.email);
+    const deviceInfo = getShortDevice(req);
 
+    // ခွင့်ပြုချက်မရှိသူများ ဝင်စမ်းပါက Denied အဖြစ် Log မှတ်မည်
     if (!access || !access.allowed) {
+      const denyStatus = access && access.found ? 'Denied (No Allow)' : 'Denied (Not in Sheet)';
+      if (isFreshSignIn) {
+        await recordLoginLog(sheets, spreadsheetId, {
+          email: googleUser.email,
+          googleName: googleUser.name,
+          staffName: access && access.staff ? access.staff.name : '-',
+          staffId: access && access.staff ? access.staff.staffId : '-',
+          status: denyStatus,
+          loginType: 'Google Sign-In',
+          deviceInfo
+        });
+      }
+
       return res.status(200).json({
         ok: true,
         allowed: false,
@@ -233,6 +343,19 @@ module.exports = async function handler(req, res) {
         reason: access && access.found
           ? 'ဤ Gmail အတွက် Finance Ops Portal တွင် Allow ခွင့်ပြုချက် မပေးထားပါ။'
           : 'ဤ Gmail သည် Finance Ops Access Management စာရင်းထဲတွင် မရှိပါ။'
+      });
+    }
+
+    // ဝင်ခွင့်ရသွားသော ဝန်ထမ်းများကို Allowed အဖြစ် Log မှတ်မည်
+    if (isFreshSignIn) {
+      await recordLoginLog(sheets, spreadsheetId, {
+        email: googleUser.email,
+        googleName: googleUser.name,
+        staffName: access.staff.name || googleUser.name,
+        staffId: access.staff.staffId || '-',
+        status: 'Allowed',
+        loginType: 'Google Sign-In',
+        deviceInfo
       });
     }
 
@@ -250,6 +373,13 @@ module.exports = async function handler(req, res) {
     });
   } catch (err) {
     console.error('Finance Ops Auth Error:', err);
-    return res.status(500).json({ ok: false, error: err.message || 'Server error' });
+    const msg = String(err.message || '');
+    if (msg.includes('caller does not have permission')) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Google Sheet ကို Service Account Email ဖြင့် Editor Share မပေးရသေးပါ (သို့မဟုတ် SPREADSHEET_ID မှားနေပါသည်)။'
+      });
+    }
+    return res.status(500).json({ ok: false, error: msg || 'Server error' });
   }
 };
