@@ -12,7 +12,6 @@ const MODULE_COLUMNS = [
   'Feedback'
 ];
 
-const SESSION_TTL_SEC = 12 * 60 * 60; // 12 Hours
 const YANGON_OFFSET_MS = 6.5 * 60 * 60 * 1000; // UTC+6:30
 const LOG_SHEET_NAME = 'Login_Logs';
 
@@ -29,18 +28,21 @@ function getSessionSecret() {
   return crypto.createHash('sha256').update(fallbackSeed).digest('hex');
 }
 
+// Permanent Session Token (သက်တမ်းမကုန်သော Token)
 function createSessionToken(user) {
   const payload = {
     email: user.email,
     picture: user.picture || '',
     gName: user.name || '',
-    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC
+    iat: Math.floor(Date.now() / 1000),
+    permanent: true
   };
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionSecret()).update(data).digest('base64url');
   return `${data}.${sig}`;
 }
 
+// Signature မှန်ကန်မှုကိုသာ စစ်ဆေးမည် (Expiration မစစ်တော့ပါ)
 function verifySessionToken(token) {
   try {
     const parts = String(token || '').split('.');
@@ -51,7 +53,8 @@ function verifySessionToken(token) {
     if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
 
     const payload = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
-    if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) return null;
+    if (!payload.email) return null;
+
     return {
       email: String(payload.email || '').toLowerCase().trim(),
       name: payload.gName || '',
@@ -85,7 +88,6 @@ async function verifyGoogleIdToken(idToken) {
   }
 }
 
-// Read + Write scope (Login_Logs ရေးမှတ်နိုင်ရန် spreadsheets အပြည့်ပေးထားသည်)
 function getSheetsClient() {
   const email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
   const rawKey = process.env.GOOGLE_PRIVATE_KEY;
@@ -115,7 +117,6 @@ function isExplicitDeny(val) {
   return ['deny', 'no', 'block', 'false', 'off', 'disallow', 'lock'].includes(v);
 }
 
-// Login_Logs Tab မရှိသေးပါက အလိုအလျောက် တည်ဆောက်ရန်
 async function ensureLoginLogSheet(sheets, spreadsheetId) {
   if (logSheetReady) return;
 
@@ -150,15 +151,12 @@ async function ensureLoginLogSheet(sheets, spreadsheetId) {
           ]]
         }
       });
-    } catch (e) {
-      // Tab already created concurrently
-    }
+    } catch (e) {}
   }
 
   logSheetReady = true;
 }
 
-// ဝင်လာသမျှ Gmail များကို Login_Logs တွင် သိမ်းဆည်းခြင်း
 async function recordLoginLog(sheets, spreadsheetId, entry) {
   try {
     await ensureLoginLogSheet(sheets, spreadsheetId);
@@ -181,7 +179,6 @@ async function recordLoginLog(sheets, spreadsheetId, entry) {
       }
     });
   } catch (err) {
-    // Log ရေးမရလည်း Portal Login မရပ်သွားအောင် Error ကို Console မှာသာ မှတ်မည်
     console.error('Login Log Write Warning:', err.message);
   }
 }
@@ -304,8 +301,8 @@ module.exports = async function handler(req, res) {
       if (!googleUser) {
         return res.status(200).json({
           ok: false,
-          code: 'SESSION_EXPIRED',
-          error: 'Session သက်တမ်းကုန်သွားပါပြီ။ Google ဖြင့် ပြန်လည်ဝင်ရောက်ပေးပါ။'
+          code: 'INVALID_SESSION',
+          error: 'Session မမှန်ကန်ပါ။ Google ဖြင့် ပြန်လည်ဝင်ရောက်ပေးပါ။'
         });
       }
     } else {
@@ -320,7 +317,6 @@ module.exports = async function handler(req, res) {
     const access = await lookupStaffAccess(sheets, spreadsheetId, googleUser.email);
     const deviceInfo = getShortDevice(req);
 
-    // ခွင့်ပြုချက်မရှိသူများ ဝင်စမ်းပါက Denied အဖြစ် Log မှတ်မည်
     if (!access || !access.allowed) {
       const denyStatus = access && access.found ? 'Denied (No Allow)' : 'Denied (Not in Sheet)';
       if (isFreshSignIn) {
@@ -346,7 +342,6 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // ဝင်ခွင့်ရသွားသော ဝန်ထမ်းများကို Allowed အဖြစ် Log မှတ်မည်
     if (isFreshSignIn) {
       await recordLoginLog(sheets, spreadsheetId, {
         email: googleUser.email,
@@ -377,7 +372,7 @@ module.exports = async function handler(req, res) {
     if (msg.includes('caller does not have permission')) {
       return res.status(403).json({
         ok: false,
-        error: 'Google Sheet ကို Service Account Email ဖြင့် Editor Share မပေးရသေးပါ (သို့မဟုတ် SPREADSHEET_ID မှားနေပါသည်)။'
+        error: 'Google Sheet ကို Service Account Email ဖြင့် Editor Share မပေးရသေးပါ။'
       });
     }
     return res.status(500).json({ ok: false, error: msg || 'Server error' });
